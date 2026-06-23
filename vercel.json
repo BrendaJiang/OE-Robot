@@ -1,0 +1,6 @@
+{
+  "rewrites": [
+    { "source": "/dispatch", "destination": "/api/index" },
+    { "source": "/health",   "destination": "/api/index" }
+  ]
+}

@@ -1,0 +1,188 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>易盘点资产派发</title>
+  <script src="https://lf-package-cn.feishucdn.com/obj/op-cn-dev-cdn/block/latest/base-sdk.js"></script>
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body {
+      font-family: -apple-system, "PingFang SC", sans-serif;
+      background: #f5f6f8;
+      padding: 16px;
+      color: #1f2329;
+    }
+    .card {
+      background: #fff;
+      border-radius: 8px;
+      padding: 20px;
+      box-shadow: 0 1px 4px rgba(0,0,0,.08);
+    }
+    h2 { font-size: 16px; font-weight: 600; margin-bottom: 16px; }
+    .desc { font-size: 13px; color: #646a73; margin-bottom: 20px; line-height: 1.6; }
+    .btn {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 8px 18px;
+      border-radius: 6px;
+      border: none;
+      cursor: pointer;
+      font-size: 14px;
+      font-weight: 500;
+      transition: opacity .15s;
+    }
+    .btn:disabled { opacity: .5; cursor: not-allowed; }
+    .btn-primary { background: #3370ff; color: #fff; }
+    .btn-primary:not(:disabled):hover { background: #2860e4; }
+    .btn-secondary { background: #f2f3f5; color: #1f2329; }
+    .btn-secondary:not(:disabled):hover { background: #e5e6eb; }
+    .actions { display: flex; gap: 8px; margin-top: 4px; }
+    #log-area {
+      margin-top: 16px;
+      max-height: 300px;
+      overflow-y: auto;
+      background: #f9fafb;
+      border: 1px solid #e5e6eb;
+      border-radius: 6px;
+      padding: 10px;
+    }
+    .log-item {
+      font-size: 12px;
+      line-height: 1.7;
+      font-family: "Menlo", "Monaco", monospace;
+      border-bottom: 1px solid #eee;
+      padding: 3px 0;
+    }
+    .log-item:last-child { border-bottom: none; }
+    .log-info    { color: #1f2329; }
+    .log-success { color: #0d9e53; font-weight: 600; }
+    .log-warn    { color: #d97706; }
+    .log-error   { color: #e02020; }
+    .progress { margin-top: 10px; font-size: 13px; color: #646a73; display: none; }
+  </style>
+</head>
+<body>
+<div class="card">
+  <h2>易盘点资产派发</h2>
+  <p class="desc">
+    自动读取<strong>提交人</strong>与<strong>资产编号识别</strong>列，<br/>
+    在易盘点查找最近领用申请单并派发，<br/>
+    结果回写至<strong>管理员确认</strong>列。
+  </p>
+
+  <div class="actions">
+    <button class="btn btn-primary"   id="btn-run"      onclick="runDispatch()">▶ 开始派发（所有行）</button>
+    <button class="btn btn-secondary" id="btn-selected" onclick="runDispatch(true)">▶ 仅选中行</button>
+    <button class="btn btn-secondary" onclick="clearLog()">清除日志</button>
+  </div>
+
+  <p class="progress" id="progress-text"></p>
+  <div id="log-area"></div>
+</div>
+
+<script>
+const COL_APPLICANT  = "提交人";
+const COL_ASSET_CODE = "资产编号识别";
+const COL_CONFIRM    = "管理员确认";
+
+// 自动用当前页面域名作为后端地址（部署后无需手填）
+const BACKEND = window.location.origin;
+
+function log(msg, level = "info") {
+  const area = document.getElementById("log-area");
+  const div  = document.createElement("div");
+  div.className   = `log-item log-${level}`;
+  div.textContent = `[${new Date().toLocaleTimeString()}] ${msg}`;
+  area.appendChild(div);
+  area.scrollTop = area.scrollHeight;
+}
+function clearLog() { document.getElementById("log-area").innerHTML = ""; }
+
+async function runDispatch(selectedOnly = false) {
+  document.getElementById("btn-run").disabled      = true;
+  document.getElementById("btn-selected").disabled = true;
+  const progressEl = document.getElementById("progress-text");
+  progressEl.style.display = "block";
+
+  try {
+    const table  = await bitable.base.getActiveTable();
+    const view   = await table.getActiveView();
+    const fields = await table.getFieldList();
+    const fm     = Object.fromEntries(fields.map(f => [f.name, f.id]));
+
+    const fApplicant = fm[COL_APPLICANT];
+    const fAssetCode = fm[COL_ASSET_CODE];
+    const fConfirm   = fm[COL_CONFIRM];
+
+    if (!fApplicant || !fAssetCode || !fConfirm) {
+      log(`列名未找到 — 提交人:${!!fApplicant} 资产编号识别:${!!fAssetCode} 管理员确认:${!!fConfirm}`, "error");
+      return;
+    }
+
+    const recordIds = selectedOnly
+      ? (await view.getSelectedRecordIds?.() ?? [])
+      : await view.getVisibleRecordIdList();
+
+    if (!recordIds.length) { log("没有可处理的行", "warn"); return; }
+    log(`共 ${recordIds.length} 行待处理`);
+
+    let done = 0, skipped = 0;
+    for (const recordId of recordIds) {
+      progressEl.textContent = `处理中 ${done + skipped + 1} / ${recordIds.length}…`;
+
+      const applicantName = extractText(await table.getCellValue(fApplicant, recordId));
+      const assetCode     = extractText(await table.getCellValue(fAssetCode, recordId));
+
+      if (!applicantName || !assetCode) {
+        log(`跳过：提交人或资产编号为空`, "warn");
+        skipped++;
+        continue;
+      }
+
+      log(`申请人: ${applicantName}  资产: ${assetCode}`);
+
+      let result = "资产状态异常", detail = "";
+      try {
+        const resp = await fetch(`${BACKEND}/dispatch`, {
+          method:  "POST",
+          headers: { "Content-Type": "application/json" },
+          body:    JSON.stringify({ applicant_name: applicantName, asset_code: assetCode }),
+        });
+        if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+        const data = await resp.json();
+        result = data.result;
+        detail = data.detail;
+        const sheetInfo = data.sheet_number ? `[${data.sheet_number} ${data.sheet_status}] ` : "";
+        log(`  ${sheetInfo}→ ${result}: ${detail}`,
+          result === "已派发" ? "success" : result === "单据待审批" ? "warn" : "error");
+      } catch (e) {
+        log(`  请求失败: ${e}`, "error");
+      }
+
+      await table.setCellValue(fConfirm, recordId, result);
+      done++;
+    }
+    log(`完成：处理 ${done} 行，跳过 ${skipped} 行`, "success");
+  } catch (e) {
+    log(`执行出错: ${e}`, "error");
+  } finally {
+    document.getElementById("btn-run").disabled      = false;
+    document.getElementById("btn-selected").disabled = false;
+    progressEl.style.display = "none";
+  }
+}
+
+function extractText(v) {
+  if (!v) return "";
+  if (typeof v === "string") return v.trim();
+  if (Array.isArray(v)) return v.map(x =>
+    typeof x === "string" ? x : (x?.name || x?.text || x?.value || "")
+  ).join("").trim();
+  if (typeof v === "object") return (v.name || v.text || v.value || "").toString().trim();
+  return String(v).trim();
+}
+</script>
+</body>
+</html>
